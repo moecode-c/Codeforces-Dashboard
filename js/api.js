@@ -21,7 +21,25 @@
     return 'cache.' + method + '?' + new URLSearchParams(params).toString();
   }
   function sharedLast() {
-    try { return Math.max(lastCall, Number(localStorage.getItem(SLOT_KEY)) || 0); } catch (e) { return lastCall; }
+    let t = 0;
+    try { t = Number(localStorage.getItem(SLOT_KEY)) || 0; } catch (e) { /* storage blocked */ }
+    // A value far in the future means the device clock was moved back: ignore it rather than stall forever.
+    if (t > Date.now() + 10000) t = 0;
+    if (lastCall > Date.now() + 10000) lastCall = Date.now();
+    return Math.max(lastCall, t);
+  }
+  /* Check-and-claim the next slot. With the Web Locks API this is atomic across tabs, so two open
+     tabs can never fire at the same moment. Returns true when this tab may call now. */
+  async function takeSlot() {
+    const attempt = () => {
+      if (sharedLast() + GAP_MS > Date.now()) return false;
+      claimSlot(Date.now());
+      return true;
+    };
+    if (navigator.locks && navigator.locks.request) {
+      try { return await navigator.locks.request('cf-api-slot', attempt); } catch (e) { /* fall through */ }
+    }
+    return attempt();
   }
   function claimSlot(t) {
     lastCall = t;
@@ -65,8 +83,9 @@
       while (queue.length) {
         const wait = sharedLast() + GAP_MS - Date.now();
         if (wait > 0) { await new Promise(r => setTimeout(r, Math.min(wait, GAP_MS * 3))); continue; }
+        if (!(await takeSlot())) continue;   // another tab took it first
         const job = queue.shift();
-        claimSlot(Date.now());
+        if (!job) break;
         run(job);
       }
     } finally { running = false; }

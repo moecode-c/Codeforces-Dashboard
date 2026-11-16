@@ -214,11 +214,21 @@
       if (h !== st.handle) return;
       // The full list can be big; the verdict poll keeps it current, so re-download it only every 30 min.
       const needAll = !st.subs || !st.ready || Date.now() - fullSubsAt > 30 * 60000;
-      const subs = needAll ? await CF.api.call('user.status', { handle: h }, { cache: true }) : null;
+      let subs = needAll ? await CF.api.call('user.status', { handle: h }, { cache: true }) : null;
       const hist = await CF.api.call('user.rating', { handle: h }, { cache: true }).catch(() => st.history || []);
       if (h !== st.handle) return;
       const firstLoad = !st.subs;
       st.info = info; st.history = hist;
+      if (subs && st.subs) {
+        // The verdict poll may have seen newer submissions/verdicts while this big list downloaded: keep those.
+        const byId = new Map(subs.map(s => [s.id, s]));
+        const maxId = subs.reduce((m, x) => Math.max(m, x.id), 0);
+        for (const s of st.subs) {
+          const f = byId.get(s.id);
+          if (!f ? s.id > maxId : isTesting(f) && !isTesting(s)) byId.set(s.id, s);
+        }
+        subs = [...byId.values()].sort((a, b) => b.creationTimeSeconds - a.creationTimeSeconds || b.id - a.id);
+      }
       if (subs) {
         fullSubsAt = Date.now();
         if (firstLoad) for (const s of subs) known.set(s.id, s.verdict);
@@ -249,8 +259,13 @@
      Codeforces' limit, and the gaps leave room for the other boards' calls. */
   let pollCount = 10;
   const isTesting = s => !s.verdict || s.verdict === 'TESTING';
+  /* 'fresh': a submission from the last 30 min is being judged (watch it closely).
+     'old': only older ones are (system testing or a rejudge, which can take an hour). */
   function judging() {
-    return !!(st.subs && st.subs.slice(0, 10).some(isTesting)) || CF.live.mySubs.some(isTesting);
+    const subs = (st.subs ? st.subs.slice(0, 10) : []).concat(CF.live.mySubs).filter(isTesting);
+    if (!subs.length) return null;
+    const recent = Date.now() / 1000 - 30 * 60;
+    return subs.some(s => s.creationTimeSeconds > recent) ? 'fresh' : 'old';
   }
   function contestRunning() {
     const now = Date.now() / 1000;
@@ -259,8 +274,10 @@
   }
   function pollDelay() {
     if (document.hidden) return 60000;
-    if (judging()) return 2500;                      // a submission is being judged: watch it closely
+    const j = judging();
+    if (j === 'fresh') return 2500;                  // you just submitted: watch the verdict closely
     if (CF.live.inGame()) return 4000;               // in a contest (official or virtual)
+    if (j === 'old') return 10000;                   // system testing / rejudge
     const newest = st.subs && st.subs.length ? st.subs[0].creationTimeSeconds : 0;
     if (Date.now() / 1000 - newest < 20 * 60 || contestRunning()) return 6000;   // you're practising right now
     return 15000;
@@ -270,7 +287,7 @@
     if (!st.subs || !st.ready) return;
     const h = st.handle;
     const recent = await CF.api.call('user.status', { handle: h, from: 1, count: pollCount },
-      { priority: judging() || CF.live.inGame() });
+      { priority: judging() === 'fresh' || CF.live.inGame() });
     if (h !== st.handle || !st.subs) return;
     const byId = new Map(st.subs.map(s => [s.id, s]));
     // Every one of them is new (e.g. the tablet slept): fetch a bigger batch next time so nothing is missed.
