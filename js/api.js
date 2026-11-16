@@ -1,10 +1,16 @@
 /* Codeforces API client.
-   Codeforces allows roughly one call every 2 seconds, so every request goes
-   through a single queue. Live-contest calls can jump the queue. Successful
-   responses are cached so the screen still has data when Wi-Fi drops. */
+   Codeforces allows one call every 2 seconds, so every request goes through a
+   single queue that starts calls at least GAP_MS apart. The slot is shared
+   through localStorage, so a reload or a second open tab can't break the limit.
+   Identical requests that are already waiting share one call. Live-contest
+   calls can jump the queue. Successful responses are cached so the screen
+   still has data when Wi-Fi drops. */
 (function () {
   const BASE = 'https://codeforces.com/api/';
   const GAP_MS = 2100;
+  const SLOT_KEY = 'cf.api.lastCall';
+  // Big downloads (all standings, the whole problemset, a full submission list) need longer on slow Wi-Fi.
+  const SLOW = { 'contest.standings': 90000, 'problemset.problems': 90000, 'user.status': 45000 };
   const queue = [];
   let running = false;
   let lastCall = 0;
@@ -14,21 +20,36 @@
   function cacheKey(method, params) {
     return 'cache.' + method + '?' + new URLSearchParams(params).toString();
   }
+  function sharedLast() {
+    try { return Math.max(lastCall, Number(localStorage.getItem(SLOT_KEY)) || 0); } catch (e) { return lastCall; }
+  }
+  function claimSlot(t) {
+    lastCall = t;
+    try { localStorage.setItem(SLOT_KEY, String(t)); } catch (e) { /* storage blocked */ }
+  }
 
   async function doFetch(method, params) {
     const url = BASE + method + '?' + new URLSearchParams(params).toString();
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 20000);
+    const timer = setTimeout(() => ctrl.abort(), SLOW[method] && !params.count ? SLOW[method] : 20000);
     try {
       const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' });
       const json = await res.json().catch(() => null);
-      if (!json) throw new Error('HTTP ' + res.status);
+      if (!json) {
+        const err = new Error('HTTP ' + res.status);
+        err.limited = res.status === 503 || res.status === 429;
+        throw err;
+      }
       if (json.status !== 'OK') {
         const err = new Error(json.comment || 'Codeforces API error');
         err.cf = true;
+        err.limited = /limit exceeded/i.test(err.message);
         throw err;
       }
       return json.result;
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error('TIMED OUT');
+      throw e;
     } finally {
       clearTimeout(timer);
     }
@@ -40,14 +61,15 @@
   async function pump() {
     if (running) return;
     running = true;
-    while (queue.length) {
-      const wait = lastCall + GAP_MS - Date.now();
-      if (wait > 0) { await new Promise(r => setTimeout(r, wait)); continue; }
-      const job = queue.shift();
-      lastCall = Date.now();
-      run(job);
-    }
-    running = false;
+    try {
+      while (queue.length) {
+        const wait = sharedLast() + GAP_MS - Date.now();
+        if (wait > 0) { await new Promise(r => setTimeout(r, Math.min(wait, GAP_MS * 3))); continue; }
+        const job = queue.shift();
+        claimSlot(Date.now());
+        run(job);
+      }
+    } finally { running = false; }
   }
 
   async function run(job) {
@@ -58,10 +80,10 @@
       if (job.cache) CF.store.set(cacheKey(job.method, job.params), { t: Date.now(), r: result });
       job.resolve(result);
     } catch (e) {
-      const limited = /limit exceeded/i.test(e.message);
-      if (limited && job.tries < 3) {
+      if (e.limited && job.tries < 3) {
+        // Codeforces says we're too fast (another device on the same network?): back off and retry.
         job.tries++;
-        lastCall = Date.now() + 2000;
+        claimSlot(Date.now() + 2000 * job.tries);
         queue.unshift(job);
         pump();
         return;
@@ -71,15 +93,31 @@
       job.reject(e);
     }
   }
+  function settle(job) { if (pending.get(job.key) === job) pending.delete(job.key); }
 
   /* call(method, params, {cache, priority}) -> Promise<result> */
+  const pending = new Map();   // key -> job still waiting or running, so duplicates share it
   CF.api.call = function (method, params, opts) {
     opts = opts || {};
-    return new Promise((resolve, reject) => {
-      const job = { method, params: params || {}, cache: !!opts.cache, tries: 0, resolve, reject };
-      if (opts.priority) queue.unshift(job); else queue.push(job);
-      pump();
+    params = params || {};
+    const key = cacheKey(method, params);
+    const same = pending.get(key);
+    if (same) {
+      if (opts.cache) same.cache = true;
+      // A priority caller shouldn't wait behind the queue for a job that hasn't started.
+      const i = queue.indexOf(same);
+      if (opts.priority && i > 0) { queue.splice(i, 1); queue.unshift(same); }
+      return same.promise;
+    }
+    const job = { key, method, params, cache: !!opts.cache, tries: 0 };
+    job.promise = new Promise((resolve, reject) => {
+      job.resolve = r => { settle(job); resolve(r); };
+      job.reject = e => { settle(job); reject(e); };
     });
+    pending.set(key, job);
+    if (opts.priority) queue.unshift(job); else queue.push(job);
+    pump();
+    return job.promise;
   };
 
   CF.api.cached = function (method, params) {

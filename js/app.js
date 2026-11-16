@@ -20,7 +20,7 @@
   CF.state = st;
   const known = new Map();   // submission id -> verdict (to detect new verdicts)
   let combo = 0;
-  const due = { full: 0, quick: 0, live: 0, team: 0, detect: 0 };
+  const due = { full: 0, live: 0, team: 0, detect: 0 };
   const $ = s => document.querySelector(s);
 
   CF.app = {};
@@ -63,7 +63,8 @@
     setInterval(scheduler, 2000);
     fastLoop();
     addEventListener('resize', debounce(() => { if (st.stats) renderAll(); }, 250));
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) { requestWakeLock(); due.quick = 0; } });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) { requestWakeLock(); kickFast(); } });
+    scheduler();   // start loading right away (the start screen covers it)
     if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
   }
 
@@ -205,19 +206,25 @@
       .sort((a, b) => a.startTimeSeconds - b.startTimeSeconds);
   }
 
+  let fullSubsAt = 0;
   async function fullRefresh() {
     const h = st.handle;
     try {
       const [info] = await CF.api.call('user.info', { handles: h }, { cache: true });
       if (h !== st.handle) return;
-      const subs = await CF.api.call('user.status', { handle: h }, { cache: true });
-      const hist = await CF.api.call('user.rating', { handle: h }, { cache: true }).catch(() => []);
+      // The full list can be big; the verdict poll keeps it current, so re-download it only every 30 min.
+      const needAll = !st.subs || !st.ready || Date.now() - fullSubsAt > 30 * 60000;
+      const subs = needAll ? await CF.api.call('user.status', { handle: h }, { cache: true }) : null;
+      const hist = await CF.api.call('user.rating', { handle: h }, { cache: true }).catch(() => st.history || []);
       if (h !== st.handle) return;
       const firstLoad = !st.subs;
       st.info = info; st.history = hist;
-      st.subs = subs;
-      if (firstLoad) for (const s of subs) known.set(s.id, s.verdict);
-      else noticeSubs(subs.slice(0, 15), { live: false });
+      if (subs) {
+        fullSubsAt = Date.now();
+        if (firstLoad) for (const s of subs) known.set(s.id, s.verdict);
+        else noticeSubs(subs.slice(0, 15), { live: false });
+        st.subs = subs;
+      }
       st.error = null;
       st.lastUpdate = Date.now();
       recompute(firstLoad && !st.ready);
@@ -235,29 +242,63 @@
     await detectLive();
   }
 
-  async function quickCheck() {
-    if (!st.subs) return;
+  /* ---------------- Verdict poll ----------------
+     One small call (your newest submissions) feeds everything: new submissions, TESTING ->
+     verdict, the live board and practice. How often depends on what's going on (pollDelay).
+     The API queue still keeps every call at least 2.1s apart, so this can never break
+     Codeforces' limit, and the gaps leave room for the other boards' calls. */
+  let pollCount = 10;
+  const isTesting = s => !s.verdict || s.verdict === 'TESTING';
+  function judging() {
+    return !!(st.subs && st.subs.slice(0, 10).some(isTesting)) || CF.live.mySubs.some(isTesting);
+  }
+  function contestRunning() {
+    const now = Date.now() / 1000;
+    return st.contestsAll.some(c => c.phase === 'CODING' ||
+      (c.phase === 'BEFORE' && c.startTimeSeconds <= now && c.startTimeSeconds + c.durationSeconds > now));
+  }
+  function pollDelay() {
+    if (document.hidden) return 60000;
+    if (judging()) return 2500;                      // a submission is being judged: watch it closely
+    if (CF.live.inGame()) return 4000;               // in a contest (official or virtual)
+    const newest = st.subs && st.subs.length ? st.subs[0].creationTimeSeconds : 0;
+    if (Date.now() / 1000 - newest < 20 * 60 || contestRunning()) return 6000;   // you're practising right now
+    return 15000;
+  }
+
+  async function pollSubs() {
+    if (!st.subs || !st.ready) return;
     const h = st.handle;
-    try {
-      const recent = await CF.api.call('user.status', { handle: h, from: 1, count: 15 });
-      if (h !== st.handle) return;
-      const byId = new Map(st.subs.map(s => [s.id, s]));
-      let changed = false;
-      for (const s of recent) {
-        const old = byId.get(s.id);
-        if (!old || old.verdict !== s.verdict) { byId.set(s.id, s); changed = true; }
-      }
-      noticeSubs(recent, { live: CF.live.inGame() });
-      if (changed) {
-        st.subs = [...byId.values()].sort((a, b) => b.creationTimeSeconds - a.creationTimeSeconds);
-        recompute(false);
-        const runningIds = new Set(st.contestsAll.filter(c => c.phase === 'CODING').map(c => c.id));
-        if (CF.live.mode !== 'live' && recent.some(x => runningIds.has(x.contestId))) await detectLive();
-        else if (!CF.live.inGame() && recent.some(x => CF.live.isVirtual(x) && x.creationTimeSeconds > Date.now() / 1000 - 6 * 3600)) await detectLive();
-      }
-      st.lastUpdate = Date.now();
-      renderHud();
-    } catch (e) { renderHud(); }
+    const recent = await CF.api.call('user.status', { handle: h, from: 1, count: pollCount },
+      { priority: judging() || CF.live.inGame() });
+    if (h !== st.handle || !st.subs) return;
+    const byId = new Map(st.subs.map(s => [s.id, s]));
+    // Every one of them is new (e.g. the tablet slept): fetch a bigger batch next time so nothing is missed.
+    pollCount = recent.length === pollCount && !recent.some(s => byId.has(s.id)) ? 100 : 10;
+    let verdictChanged = false, newSub = false;
+    for (const s of recent) {
+      const old = byId.get(s.id);
+      if (!old) newSub = true;
+      if (!old || old.verdict !== s.verdict) verdictChanged = true;
+      if (!old || old.verdict !== s.verdict || old.passedTestCount !== s.passedTestCount) byId.set(s.id, s);
+    }
+    const L = CF.live;
+    const inContest = s => L.inGame() && L.contest && s.contestId === L.contest.id;
+    noticeSubs(recent.filter(inContest), { live: true });
+    noticeSubs(recent.filter(s => !inContest(s)), { live: false });
+    const liveChanged = L.mergeSubs(recent);
+    st.subs = [...byId.values()].sort((a, b) => b.creationTimeSeconds - a.creationTimeSeconds || b.id - a.id);
+    if (verdictChanged) recompute(false);
+    else if (liveChanged) renderBoard('live');
+    st.lastUpdate = Date.now();
+    renderHud();
+    if (newSub) {
+      const now = Date.now() / 1000;
+      const runningIds = new Set(st.contestsAll.filter(c => c.phase === 'CODING' ||
+        (c.startTimeSeconds <= now && c.startTimeSeconds + c.durationSeconds > now)).map(c => c.id));
+      if (L.mode !== 'live' && recent.some(x => runningIds.has(x.contestId))) await detectLive();
+      else if (!L.inGame() && recent.some(x => L.isVirtual(x) && x.creationTimeSeconds > now - 6 * 3600)) await detectLive();
+    }
   }
 
   async function detectLive() {
@@ -288,16 +329,7 @@
     CF.scheduling = true;
     const t = Date.now();
     try {
-      if (t >= due.full) { due.full = t + st.settings.refreshMin * 60000; due.quick = t + 60000; due.detect = t + 60000; await fullRefresh(); }
-      if (t >= due.quick) {
-        // Faster while a contest is running or one of your submissions is still being judged.
-        const now = t / 1000;
-        const running = st.contestsAll.some(c => c.phase === 'CODING' ||
-          (c.startTimeSeconds <= now && c.startTimeSeconds + c.durationSeconds > now));
-        due.quick = t + (running || CF.live.inGame() ? 8000 : 60000);
-        await quickCheck();
-        if (st.subs && st.subs.slice(0, 5).some(x => !x.verdict || x.verdict === 'TESTING')) due.quick = Date.now() + 3000;
-      }
+      if (t >= due.full) { due.full = t + st.settings.refreshMin * 60000; due.detect = t + 60000; await fullRefresh(); }
       if (t >= due.detect) { due.detect = t + 60000; await detectLive(); }
       if (t >= due.live) {
         due.live = t + CF.live.pollSeconds() * 1000;
@@ -309,21 +341,19 @@
     } finally { CF.scheduling = false; }
   }
 
-  /* Verdict loop for live contests. Runs on its own so the big
-     5-minute refresh or a standings download can never delay a verdict. */
-  let fastTimer = null;
-  function kickFast() { clearTimeout(fastTimer); fastLoop(); }   // check right now
+  /* Runs the verdict poll on its own timer, so the big refresh or a standings
+     download can never delay a verdict. */
+  let fastTimer = null, polling = false;
+  function kickFast() { clearTimeout(fastTimer); fastTimer = setTimeout(fastLoop, 0); }   // check right now
   async function fastLoop() {
     clearTimeout(fastTimer);
-    let delay = CF.live.fastDelay();
-    try {
-      if (delay && st.ready && !document.hidden) {
-        const changed = await CF.live.pollVerdicts(st);
-        if (changed) renderBoard('live');
-        delay = CF.live.fastDelay();
-      }
-    } finally {
-      fastTimer = setTimeout(fastLoop, delay || 3000);
+    if (polling) return;   // the running poll schedules the next one
+    polling = true;
+    try { await pollSubs(); } catch (e) { renderHud(); }
+    finally {
+      polling = false;
+      clearTimeout(fastTimer);
+      fastTimer = setTimeout(fastLoop, pollDelay());
     }
   }
 
@@ -340,7 +370,6 @@
       if (!st.ready) continue;
       if (CF.isFinalVerdict(s.verdict) && (prev === undefined || !CF.isFinalVerdict(prev))) fresh.push(s);
       else if (prev === undefined && !CF.isFinalVerdict(s.verdict) && !ctx.fromFast) {
-        if (ctx.live || CF.live.inGame()) setTimeout(kickFast, 0);
         CF.fx.toast('<span class="toast-icon">⌛</span><div><b>SUBMITTED ' + CF.esc(s.problem.index) + '</b><br>Testing...</div>');
       }
     }

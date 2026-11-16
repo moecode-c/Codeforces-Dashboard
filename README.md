@@ -50,15 +50,16 @@ Nothing is streamed, so it uses **0 KB of data**.
 - **Night mode** hours, sound, CRT scanlines, refresh interval (3/5/10 min)
 
 ## How refreshing works
-Codeforces allows about 1 API call every 2 seconds, so every call goes through one queue.
+Codeforces allows 1 API call every 2 seconds, so every call goes through one queue that starts calls at
+least 2.1 s apart. The slot is shared between tabs (and survives a reload), identical waiting requests share
+one call, and if Codeforces ever answers "call limit exceeded" the queue backs off and retries.
 
 | What | How often |
 |------|-----------|
-| **Your verdicts in a live contest** | **every 2.5 s while a submission is being judged**, every 6 s otherwise. A new submission triggers an instant check. |
-| Your latest 15 submissions (practice verdicts, detecting that you joined a contest) | every 8 s while a contest is running, 3 s while something is testing, otherwise every 60 s |
-| System testing after a contest | every 10 s |
+| **Your newest submissions** (one small call that feeds practice, the live board, toasts and contest detection) | **every 2.5 s while one of your submissions is being judged**, 4 s during a contest (official or virtual), 6 s while you're practising (submitted in the last 20 min) or a contest is running, otherwise 15 s; 60 s when the screen is off |
+| System testing after a contest | every 60 s (plus the poll above) |
 | Full contest standings (rank, points) | only while the Live board is open: every 2 min live, once otherwise |
-| Full profile (info, all submissions, rating history, contest list) | every 5 min (setting) |
+| Profile, rating history, contest list | every 5 min (setting); the full submission list only every 30 min, since the poll above keeps it current |
 | Teammates: profiles + last online (one call for the whole team) | every 1 min while the Teammates board is open, otherwise every 2 min |
 | Teammates: submissions | after a teammate has been online since the last check, and at least every 30 min (only the newest 50; the full history is downloaded once and kept in IndexedDB) |
 | Teammates: rating history / blog posts | every 30 min / every 6 h |
