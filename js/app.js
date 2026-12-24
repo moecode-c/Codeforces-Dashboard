@@ -75,7 +75,11 @@
     setTimeout(() => $('#start-screen').remove(), 600);
     goFullscreen();
     requestWakeLock();
-    if (st.settings.radio.on) setTimeout(() => CF.radio.play(), 1200);
+    if (st.settings.radio.on) setTimeout(() => {
+      // Started during night mode: hold the music until it wakes up.
+      if ($('#night').classList.contains('open') && st.settings.radio.nightPause) nightPausedRadio = true;
+      else CF.radio.play();
+    }, 1200);
     scheduler();
   }
 
@@ -102,9 +106,10 @@
         if (e.key === 'Enter') startVirtual();
         return;
       }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;   // browser shortcuts such as Ctrl+R
       if (e.key === 'Escape') toggleRadioPanel(false);
-      if ((BOARDS[st.board].id === 'stopwatch' || CF.stopwatch.focusOpen()) && CF.stopwatch.keydown(e)) return;
       if (document.getElementById('card').classList.contains('open')) return;
+      if ((BOARDS[st.board].id === 'stopwatch' || CF.stopwatch.focusOpen()) && CF.stopwatch.keydown(e)) return;
       if (e.target.tagName === 'INPUT') return;
       if (e.key === 'ArrowRight') goTo(st.board + 1);
       if (e.key === 'ArrowLeft') goTo(st.board - 1);
@@ -195,7 +200,7 @@
     if (info && subs) {
       st.info = info[0]; st.subs = subs; st.history = hist || [];
       for (const s of subs) known.set(s.id, s.verdict);
-      recompute(true);
+      recompute(true, true);
     }
   }
 
@@ -232,7 +237,11 @@
       if (subs) {
         fullSubsAt = Date.now();
         if (firstLoad) for (const s of subs) known.set(s.id, s.verdict);
-        else noticeSubs(subs.slice(0, 15), { live: false });
+        else {
+          noticeSubs(subs.slice(0, 15), { live: false });
+          // Older ones that arrived while the dashboard was closed are not news.
+          for (const s of subs) if (!known.has(s.id)) known.set(s.id, s.verdict);
+        }
         st.subs = subs;
       }
       st.error = null;
@@ -241,13 +250,16 @@
       st.ready = true;
       setTimeout(() => CF.extras.checkMorning(st), 2500);
     } catch (e) {
+      if (h !== st.handle) return;   // the player was switched meanwhile
+      // Nothing works before the first load, so don't wait the full interval (e.g. Wi-Fi wasn't up yet).
+      if (!st.ready) due.full = Math.min(due.full, Date.now() + 30000);
       st.error = e.message;
       if (!st.stats) showError(e.message);
       renderHud();
     }
     try {
       setContests(await CF.api.call('contest.list', { gym: false }, { cache: true }));
-      renderBoard('overview');
+      renderBoard('overview'); renderBoard('calendar');
     } catch (e) { /* keep cached list */ }
     await detectLive();
   }
@@ -337,6 +349,8 @@
         '<br>See your ghost rank on the Live board.</div>', '#ffd23f');
     }
     document.querySelectorAll('.dot')[1].classList.toggle('alert', CF.live.inGame());
+    // The next refresh may still be planned 10 minutes ahead, from before the contest started.
+    due.live = Math.min(due.live, Date.now() + CF.live.pollSeconds() * 1000);
     if (changed || !CF.live.lastLoad) { await CF.live.refresh(st, true); }
     renderBoard('live');
   }
@@ -405,13 +419,16 @@
     });
   }
 
-  function recompute(silent) {
+  /* fromCache: drawn from saved data that can be older than your saved progress, so don't touch that. */
+  function recompute(silent, fromCache) {
     const prev = st.stats;
     st.stats = CF.computeStats(st.info, st.subs, st.history);
     st.quests = CF.dailyQuests(st.handle, st.stats);
     applyTheme();
-    checkProgress(prev, silent);
-    CF.extras.boss.check(st, silent);
+    if (!fromCache) {
+      checkProgress(prev, silent);
+      CF.extras.boss.check(st, silent);
+    }
     renderAll();
   }
 
@@ -521,6 +538,8 @@
   const alerted = new Set();
   function tick() {
     const t = Date.now() / 1000;
+    // First, so the countdowns these draw are filled in right below.
+    if (Math.floor(t) % 30 === 0) { checkNight(); CF.extras.checkWarmup(st); CF.extras.checkMorning(st); }
     document.querySelectorAll('[data-countdown]').forEach(el => {
       const left = Number(el.dataset.countdown) - t;
       el.textContent = left > 0 ? CF.fmtClock(left) : '00:00:00';
@@ -545,7 +564,6 @@
         setTimeout(() => { due.full = 0; }, 30000);
       }
     }
-    if (Math.floor(t) % 30 === 0) { checkNight(); CF.extras.checkWarmup(st); CF.extras.checkMorning(st); }
   }
 
   /* ---------------- Night mode ---------------- */
@@ -559,7 +577,7 @@
     return a <= b ? cur >= a && cur < b : cur >= a || cur < b;
   }
   function checkNight() {
-    const on = nightForced || (inNightWindow() && Date.now() > nightSnoozeUntil && CF.live.mode !== 'live');
+    const on = nightForced || (inNightWindow() && Date.now() > nightSnoozeUntil && !CF.live.inGame());
     const ov = $('#night');
     const was = ov.classList.contains('open');
     ov.classList.toggle('open', on);

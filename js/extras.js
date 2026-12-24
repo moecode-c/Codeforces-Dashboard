@@ -13,22 +13,23 @@
 
   /* ---------------- Problemset cache ---------------- */
   // Stored compactly: [contestId, index, rating, name, solvedCount]. Refreshed every 3 days.
-  const PS = CF.problemset = { list: null, loading: null };
+  const PS = CF.problemset = { list: null, at: 0, loading: null };
   PS.load = function () {
-    if (PS.list) return Promise.resolve(PS.list);
+    if (PS.list && Date.now() - PS.at < 3 * 86400e3) return Promise.resolve(PS.list);
     const c = CF.store.get('pset', null);
     const unpack = arr => arr.map(a => ({ contestId: a[0], index: a[1], rating: a[2], name: a[3], solvedCount: a[4] }));
-    if (c && Date.now() - c.t < 3 * 86400e3) { PS.list = unpack(c.p); return Promise.resolve(PS.list); }
+    if (c && Date.now() - c.t < 3 * 86400e3) { PS.list = unpack(c.p); PS.at = c.t; return Promise.resolve(PS.list); }
     if (PS.loading) return PS.loading;
     PS.loading = CF.api.call('problemset.problems', {}).then(r => {
       const solved = new Map(r.problemStatistics.map(s => [s.contestId + s.index, s.solvedCount]));
       const packed = r.problems.filter(p => p.rating && p.contestId)
         .map(p => [p.contestId, p.index, p.rating, p.name, solved.get(p.contestId + p.index) || 0]);
       CF.store.set('pset', { t: Date.now(), p: packed });
-      PS.list = unpack(packed);
+      PS.list = unpack(packed); PS.at = Date.now();
       return PS.list;
     }).catch(e => {
-      if (c) { PS.list = unpack(c.p); return PS.list; }   // stale copy beats nothing
+      if (!PS.list && c) PS.list = unpack(c.p);
+      if (PS.list) return PS.list;   // stale copy beats nothing
       throw e;
     }).finally(() => { PS.loading = null; });
     return PS.loading;
@@ -148,6 +149,8 @@
   function weekStart() {
     const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d;
   }
+  /* Next Monday 00:00. Not 7 x 24 h: a week with a clock change is an hour longer or shorter. */
+  function weekEnd() { const d = weekStart(); d.setDate(d.getDate() + 7); return Math.floor(d / 1000); }
   const B = X.boss = {};
   B.state = st => {
     const b = CF.store.get('boss.' + st.handle.toLowerCase(), null);
@@ -255,7 +258,7 @@
     const hit = lastHp != null && lastId === bossId(b) && f.left < lastHp;
     lastHp = f.left; lastId = bossId(b);
     const dk = B.diff(), bd = B.DIFFS[b.diff] || B.DIFFS.normal;
-    const end = Math.floor(weekStart() / 1000) + 7 * 86400;
+    const end = weekEnd();
     const wins = (st.profile.bossWins || []).length;
     const arena =
       '<div class="boss-arena' + (f.dead ? ' dead' : '') + (hit ? ' hit' : '') + '">' +

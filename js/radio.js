@@ -228,6 +228,8 @@
   }
 
   function scheduler() {
+    // Timers slow down in a background tab: skip what was missed instead of playing it all at once.
+    if (nextTime < ctx.currentTime - 0.1) nextTime = ctx.currentTime + 0.05;
     while (nextTime < ctx.currentTime + 0.2) {
       playStep(nextTime, step);
       nextTime += 60 / track.bpm / 4;
@@ -269,7 +271,9 @@
   R.skip = function () { if (R.playing) { step = 0; nextTime = ctx.currentTime + 0.3; newTrack(); } };
   R.setVolume = function (v) {
     R.volume = v;
-    if (out && R.playing) out.gain.setTargetAtTime(v * 0.5, ctx.currentTime, 0.05);
+    if (!out || !R.playing) return;
+    out.gain.cancelScheduledValues(ctx.currentTime);   // else the fade-in would return to the old volume
+    out.gain.setTargetAtTime(v * 0.5, ctx.currentTime, 0.05);
   };
   /* Quiet the music while a sound effect plays. */
   R.duck = function (seconds) {

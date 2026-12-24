@@ -91,7 +91,8 @@
     await T.ready;
     const list = st.settings.teammates.slice();
     const active = CF.app.currentBoard && CF.app.currentBoard() === 'teammates';
-    if (Date.now() - T.lastInfo >= (active ? EVERY.infoActive : EVERY.info)) {
+    // A few seconds of slack: lastInfo is set after the download, so an exact minute would skip every other tick.
+    if (Date.now() - T.lastInfo >= (active ? EVERY.infoActive : EVERY.info) - 15000) {
       await loadInfo(list);
       CF.app.renderBoard('teammates');
     }
@@ -515,10 +516,10 @@
 
   function tContests(m) {
     const s = m.stats, h = (m.history || []).slice().reverse();
-    const ups = h.filter(c => c.newRating > c.oldRating).length;
+    const ups = h.filter(c => c.newRating > c.oldRating).length, downs = h.filter(c => c.newRating < c.oldRating).length;
     const tiles = '<div class="tm-tiles">' +
       ptile('RATED', s.contests) +
-      ptile('UP / DOWN', '<span class="good">' + ups + '</span><small>/</small><span class="danger">' + (h.length - ups) + '</span>') +
+      ptile('UP / DOWN', '<span class="good">' + ups + '</span><small>/</small><span class="danger">' + downs + '</span>') +
       ptile('BEST RANK', s.bestRank ? '#' + CF.fmtNum(s.bestRank.rank) : '-') +
       ptile('BEST GAIN', s.biggestGain ? '+' + s.biggestGain.d : '-', 'good') +
       ptile('WORST DROP', s.biggestDrop ? s.biggestDrop.d : '-', 'danger') +
@@ -562,10 +563,10 @@
     // Contests you both took part in.
     const mine = new Map((me.history || []).map(c => [c.contestId, c]));
     const common = (m.history || []).filter(c => mine.has(c.contestId)).reverse();
-    let wins = 0;
+    let wins = 0, losses = 0;
     const cRows = common.map(c => {
       const y = mine.get(c.contestId), won = y.rank < c.rank;
-      if (won) wins++;
+      if (won) wins++; else if (y.rank > c.rank) losses++;
       return '<tr><td class="tl"><a href="' + contestUrl(c.contestId) + '" target="_blank" rel="noopener">' + esc(c.contestName) + '</a></td>' +
         '<td class="' + (won ? 'good' : '') + '">#' + CF.fmtNum(y.rank) + ' ' + signed(y.newRating - y.oldRating) + '</td>' +
         '<td class="' + (!won && y.rank !== c.rank ? 'good' : '') + '">#' + CF.fmtNum(c.rank) + ' ' + signed(c.newRating - c.oldRating) + '</td></tr>';
@@ -581,7 +582,7 @@
 
     return '<div class="grid g-mate-vs">' +
       panel('⚔ HEAD TO HEAD', '<div class="tm-scroll">' + vs + '</div>', 'mv-vs') +
-      panel('⚑ SAME CONTESTS · ' + wins + 'W ' + (common.length - wins) + 'L', common.length
+      panel('⚑ SAME CONTESTS · ' + wins + 'W ' + losses + 'L', common.length
         ? '<div class="tm-scroll" data-keep="common"><table class="tm-table"><thead><tr><th class="tl">CONTEST</th><th>YOU</th><th>' + esc(m.handle) +
           '</th></tr></thead><tbody>' + cRows + '</tbody></table></div>'
         : '<div class="dim center pad">NO CONTESTS IN COMMON YET</div>', 'mv-common') +

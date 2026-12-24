@@ -66,7 +66,7 @@ CF.fmtRel = function (sec) {
   return h + ':' + CF.pad(m);
 };
 CF.timeAgo = function (ts) {
-  const s = Math.floor(Date.now() / 1000 - ts);
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - ts));   // the device clock may run a little behind
   if (s < 60) return s + 's ago';
   if (s < 3600) return Math.floor(s / 60) + 'm ago';
   if (s < 86400) return Math.floor(s / 3600) + 'h ago';
@@ -163,8 +163,16 @@ CF.store = {
     catch (e) { return fallback; }
   },
   set(key, val) {
-    try { localStorage.setItem('cfa.' + key, JSON.stringify(val)); return true; }
-    catch (e) { return false; }
+    const v = JSON.stringify(val);
+    const put = () => { try { localStorage.setItem('cfa.' + key, v); return true; } catch (e) { return false; } };
+    if (put()) return true;
+    // Storage is full: drop things that can be downloaded again, so settings and progress always get saved.
+    const progress = !/^(cache\.|standings\.|rsample\.|pset$)/.test(key);
+    for (const old of progress ? [/^cfa\.(standings|rsample)\./, /^cfa\.(cache\.|pset$)/] : [/^cfa\.(standings|rsample)\./]) {
+      try { Object.keys(localStorage).filter(k => old.test(k) && k !== 'cfa.' + key).forEach(k => localStorage.removeItem(k)); } catch (e) { /* storage blocked */ }
+      if (put()) return true;
+    }
+    return false;
   },
 };
 

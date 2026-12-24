@@ -29,12 +29,15 @@
   /* True while you're in a contest right now (official or virtual). */
   L.inGame = () => L.mode === 'live' || L.mode === 'virtual';
 
+  /* Saved standings hold your own row, so every handle has its own copy. */
+  const sumKey = (st, id) => 'standings.' + id + '.' + st.handle.toLowerCase();
+
   /* A virtual participation that is still running: from your submissions, or one you started here. */
   function runningVirtual(st, all, subs) {
     const t = now();
     const ended = CF.store.get('virtualEnded', null);
     const skip = (id, start) => ended && ended.contestId === id && start < ended.at;
-    for (const s of subs.slice(0, 60)) {
+    for (const s of subs.slice(-60).reverse()) {   // oldest first in stats.subs, so take the end
       if (!isVirtual(s) || !s.author.startTimeSeconds) continue;
       const c = all.find(x => x.id === s.contestId);
       if (c && s.author.startTimeSeconds + c.durationSeconds > t && !skip(c.id, s.author.startTimeSeconds))
@@ -96,7 +99,7 @@
         bestT = s.creationTimeSeconds; bestId = s.contestId; bestV = isVirtual(s) ? s.author.startTimeSeconds : 0;
       }
       if (bestId) {
-        pick = all.find(c => c.id === bestId) || { id: bestId, name: last ? last.contestName : 'Contest ' + bestId };
+        pick = all.find(c => c.id === bestId) || { id: bestId, name: last && last.contestId === bestId ? last.contestName : 'Contest ' + bestId };
         mode = 'recent';
         if (bestV) { kind = 'virtual'; vstart = bestV; }
       }
@@ -108,9 +111,9 @@
     if (!pick) { L.contest = null; return changed; }
     if (changed) {
       L.contest = pick; L.problems = []; L.myRow = null; L.mySubs = []; L.ratingChange = null;
-      L.rows = null; L.summary = null; L.rowAt = 0; L.lastLoad = 0; L.verdictsLoadedFor = null;
+      L.rows = null; L.summary = null; L.rowAt = 0; L.lastLoad = 0; L.verdictsLoadedFor = null; L.standingsError = null;
       // Small summary saved from an earlier download, so we don't re-download megabytes.
-      const cached = CF.store.get('standings.' + pick.id, null);
+      const cached = CF.store.get(sumKey(st, pick.id), null);
       if (cached) {
         L.summary = cached;
         L.problems = cached.problems || [];
@@ -167,12 +170,12 @@
      Returns true when anything changed. */
   L.pollVerdicts = async function (st) {
     if (!L.contest || L.verdictLoading) return false;
-    const id = L.contest.id, live = L.inGame();
+    const id = L.contest.id, live = L.inGame(), handle = st.handle;
     L.verdictLoading = true;
     try {
       const count = L.verdictsLoadedFor === id ? 30 : 200;
-      const subs = await CF.api.call('contest.status', { contestId: id, handle: st.handle, from: 1, count }, { priority: true });
-      if (!L.contest || L.contest.id !== id) return false;
+      const subs = await CF.api.call('contest.status', { contestId: id, handle, from: 1, count }, { priority: true });
+      if (!L.contest || L.contest.id !== id || st.handle !== handle) return false;
       const changed = merge(subs, id) || L.verdictsLoadedFor !== id;
       L.verdictsLoadedFor = id;
       if (changed && CF.app) CF.app.noticeSubs(L.mySubs, { live, contestId: id, fromFast: true });
@@ -209,7 +212,7 @@
       if (!L.contest || L.contest.id !== id) return;
       if (L.rows && L.kind === 'official') {
         const p = L.predict(st);
-        if (p && L.summary) { L.summary.pred = p; CF.store.set('standings.' + id, L.summary); }
+        if (p && L.summary) { L.summary.pred = p; CF.store.set(sumKey(st, id), L.summary); }
         // The contest is over and the prediction is saved: free the big list.
         if (L.mode === 'recent' && p) L.rows = null;
       }
@@ -253,7 +256,7 @@
         friends: friendRows(rows, st),
         pred: L.summary ? L.summary.pred : undefined,
       };
-      CF.store.set('standings.' + id, L.summary);
+      CF.store.set(sumKey(st, id), L.summary);
     } catch (e) {
       L.standingsError = e.message;
     } finally {
@@ -454,10 +457,12 @@
         (res && res.points > 1 ? ' · ' + res.points : ''), sub: (pre ? 'PRETESTS PASSED' : 'ACCEPTED') + (res && res.rejectedAttemptCount ? ' -' + res.rejectedAttemptCount : ''),
         wrong: res ? res.rejectedAttemptCount : 0, subs };
     }
-    const wrongs = subs.filter(s => CF.isFinalVerdict(s.verdict) && s.verdict !== 'COMPILATION_ERROR').length;
+    // The standings can be minutes behind your own verdicts. Failing test 1 is free on CF rounds.
+    const wrongs = Math.max(res ? res.rejectedAttemptCount : 0, subs.filter(s => CF.isFinalVerdict(s.verdict) &&
+      s.verdict !== 'COMPILATION_ERROR' && !(!isIcpc() && s.passedTestCount === 0)).length);
     if (latest) return { cls: 'failed', icon: '✘', line: CF.verdictShort(latest.verdict) +
       (latest.passedTestCount != null && latest.verdict !== 'COMPILATION_ERROR' ? ' T' + (latest.passedTestCount + 1) : ''),
-      sub: '-' + (res ? res.rejectedAttemptCount : wrongs), subs };
+      sub: wrongs ? '-' + wrongs : '', subs };
     return { cls: 'untried', icon: '·', line: '', subs };
   }
 
@@ -482,7 +487,8 @@
       timer = end ? '<span class="small dim">ENDED ' + CF.timeAgo(end).toUpperCase() + '</span>' : '';
     }
     const row = L.myRow;
-    const solvedN = row ? row.problemResults.filter(r => r.points > 0).length : 0;
+    const solvedN = L.problems.filter((p, i) => (row && row.problemResults[i] && row.problemResults[i].points > 0) ||
+      L.mySubs.some(s => s.problem.index === p.index && s.verdict === 'OK')).length;   // your own verdicts arrive before the standings
     const rc = L.ratingChange;
     const d = rc ? rc.newRating - rc.oldRating : null;
     return '<div class="live-head">' +

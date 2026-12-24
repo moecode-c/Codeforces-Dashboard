@@ -88,7 +88,7 @@
     const lastAc = solvedList.length ? Math.max(...subs.filter(s => s.verdict === 'OK').map(s => s.creationTimeSeconds)) : null;
 
     const unfinished = [...attempts.entries()]
-      .filter(([k, a]) => !solved.has(k) && a.lastVerdict !== 'TESTING')
+      .filter(([k, a]) => !solved.has(k) && CF.isFinalVerdict(a.lastVerdict))
       .map(([, a]) => a)
       .sort((x, y) => y.last - x.last);
 
@@ -100,6 +100,7 @@
       if (!biggestDrop || d < biggestDrop.d) biggestDrop = Object.assign({ d }, h);
     }
     if (biggestDrop && biggestDrop.d >= 0) biggestDrop = null;
+    if (biggestGain && biggestGain.d <= 0) biggestGain = null;
     const lastContest = history.length ? history[history.length - 1] : null;
 
     const langList = Object.entries(langs).sort((a, b) => b[1] - a[1]);

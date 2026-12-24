@@ -105,6 +105,7 @@
   };
   sw.keydown = function (e) {
     if (e.target.tagName === 'INPUT') return false;
+    if (e.repeat) { if (e.code === 'Space') e.preventDefault(); return e.code === 'Space'; }   // key held down
     if (e.key === 'Escape' && sw.focusOpen()) { closeFocus(); return true; }
     if (e.key === 'f' || e.key === 'F') { sw.focusOpen() ? closeFocus() : openFocus(); return true; }
     if (e.code === 'Space') { e.preventDefault(); toggle(); return true; }

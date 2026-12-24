@@ -52,7 +52,7 @@
     const timer = setTimeout(() => ctrl.abort(), SLOW[method] && !params.count ? SLOW[method] : 20000);
     try {
       const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' });
-      const json = await res.json().catch(() => null);
+      const json = await res.json().catch(e => { if (e.name === 'AbortError') throw e; return null; });
       if (!json) {
         const err = new Error('HTTP ' + res.status);
         err.limited = res.status === 503 || res.status === 429;
