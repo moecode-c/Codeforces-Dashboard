@@ -202,9 +202,17 @@
       const age = now() - (L.rowAt || 0);
       const need = !L.problems.length ||
         (L.kind === 'virtual' && !L.rows && (L.mode === 'virtual' || L.boardActive)) ||
+        (L.boardActive && awaitingRating() && !(L.summary && L.summary.pred)) ||
         (L.boardActive && ((live && age > 120) || (!finished && age > 300) || (finished && L.summary && !L.summary.final)));
       if (need) await L.loadStandings(st);
-      if ((live || L.kind === 'virtual') && L.rows && !(L.sample && L.sample.contestId === id)) await L.loadSample(st);
+      if (L.rows) await L.loadSample(st);
+      if (!L.contest || L.contest.id !== id) return;
+      if (L.rows && L.kind === 'official') {
+        const p = L.predict(st);
+        if (p && L.summary) { L.summary.pred = p; CF.store.set('standings.' + id, L.summary); }
+        // The contest is over and the prediction is saved: free the big list.
+        if (L.mode === 'recent' && p) L.rows = null;
+      }
       L.lastLoad = now();
     } catch (e) {
       console.warn('live refresh failed', e);
@@ -212,6 +220,13 @@
       L.loading = false;
     }
   };
+
+  /* True between the end of an official contest you took part in and its rating update. */
+  function awaitingRating() {
+    const c = L.contest;
+    return !!(c && L.mode === 'recent' && L.kind === 'official' && !L.ratingChange && !(L.summary && !L.summary.myRow) &&
+      c.startTimeSeconds && now() - (c.startTimeSeconds + (c.durationSeconds || 7200)) < 3 * 86400);
+  }
 
   L.loadStandings = async function (st) {
     if (!L.contest || L.standingsLoading) return;
@@ -226,8 +241,9 @@
       const me = st.handle.toLowerCase();
       const myIdx = rows.findIndex(row => row.party.members.some(m => m.handle.toLowerCase() === me));
       L.myRow = myIdx >= 0 ? rows[myIdx] : null;
-      // Keep the big list in memory only while live, or for virtuals (needed for the ghost rank).
-      L.rows = L.mode === 'live' || L.kind === 'virtual' ? rows : null;
+      // Keep the big list in memory only while live, for virtuals (needed for the ghost rank),
+      // or until the final prediction is made.
+      L.rows = L.mode === 'live' || L.kind === 'virtual' || (myIdx >= 0 && awaitingRating()) ? rows : null;
       L.rowAt = now();
       L.standingsError = null;
       L.summary = {
@@ -235,6 +251,7 @@
         top: rows.slice(0, 10),
         around: myIdx >= 0 ? rows.slice(Math.max(0, myIdx - 5), myIdx + 6) : [],
         friends: friendRows(rows, st),
+        pred: L.summary ? L.summary.pred : undefined,
       };
       CF.store.set('standings.' + id, L.summary);
     } catch (e) {
@@ -250,27 +267,55 @@
   }
   /* ---------- Rating predictor ----------
      Codeforces' formula needs everyone's rating. Downloading all of them is too much for a
-     tablet, so we fetch a spread-out sample of up to 400 contestants once per contest and
-     scale it up. The result is an estimate (shown with ≈), usually within a few points. */
-  const SAMPLE = 400;
+     tablet, so we fetch a spread-out sample of up to 400 contestants and scale it up.
+     Early standings hold mostly strong, fast people, so the sample is retaken as the
+     contest goes on and once more after it ends. The result is an estimate (shown with ≈). */
+  const SAMPLE = 400, SAMPLE_AGE = 300;
+  function sampleFresh(s) {
+    if (!s || !L.contest || s.contestId !== L.contest.id || s.shift == null) return false;
+    return s.final || (L.mode === 'live' && L.rowAt - s.at < SAMPLE_AGE);
+  }
   L.loadSample = async function (st) {
     if (!L.rows || !L.contest || L.sampleLoading) return;
     const id = L.contest.id;
-    const have = L.sample && L.sample.contestId === id ? L.sample : CF.store.get('rsample.' + id, null);
-    if (have) { L.sample = have; return; }
+    if (!L.sample || L.sample.contestId !== id) L.sample = CF.store.get('rsample.' + id, null);
+    if (sampleFresh(L.sample)) return;
     const contestants = L.rows.filter(r => r.party.participantType === 'CONTESTANT' && r.party.members.length);
     if (!contestants.length) return;
-    const step = Math.max(1, contestants.length / SAMPLE), handles = [];
-    for (let i = 0; i < contestants.length && handles.length < SAMPLE; i += step) handles.push(contestants[Math.floor(i)].party.members[0].handle);
+    const at = L.rowAt, final = L.mode !== 'live', n = contestants.length;
+    const step = Math.max(1, n / SAMPLE), picked = [];
+    for (let i = 0; i < n && picked.length < SAMPLE; i += step) picked.push(Math.floor(i));
+    // Ties count as the worst place of the tie (like Codeforces).
+    const sameScore = (a, b) => a.points === b.points && a.penalty === b.penalty;
+    const ranks = picked.map(i => { while (i + 1 < n && sameScore(contestants[i], contestants[i + 1])) i++; return i + 1; });
     L.sampleLoading = true;
     try {
-      const users = await CF.api.call('user.info', { handles: handles.join(';') });
-      L.sample = { contestId: id, ratings: users.map(u => u.rating != null ? u.rating : 1400) };
+      const users = await CF.api.call('user.info', { handles: picked.map(i => contestants[i].party.members[0].handle).join(';') });
+      const ratings = users.map(u => u.rating || 1400);
+      L.sample = { contestId: id, at, final, ratings, shift: ratingShift(ratings, ranks, n) };
       CF.store.set('rsample.' + id, L.sample);
     } catch (e) {
       console.warn('rating sample failed', e);
     } finally { L.sampleLoading = false; }
   };
+
+  /* Expected place of rating R among n contestants, and the rating whose expected place is target. */
+  function seedFn(ratings, n) {
+    const w = (n - 1) / ratings.length;
+    return R => { let x = 1; for (const rj of ratings) x += w / (1 + Math.pow(10, (R - rj) / 400)); return x; };
+  }
+  function ratingForSeed(seed, target) {
+    let lo = -1000, hi = 6000;
+    while (hi - lo > 0.5) { const mid = (lo + hi) / 2; if (seed(mid) < target) hi = mid; else lo = mid; }
+    return (lo + hi) / 2;
+  }
+  const rawDelta = (seed, old, rank) => Math.trunc((ratingForSeed(seed, Math.sqrt(seed(old) * rank)) - old) / 2);
+  /* Codeforces moves everyone by the same amount so that ratings don't inflate. */
+  function ratingShift(ratings, ranks, n) {
+    const seed = seedFn(ratings, n);
+    const sum = ratings.reduce((a, r, i) => a + rawDelta(seed, r, ranks[i]), 0);
+    return Math.trunc(-sum / ratings.length) - 1;
+  }
 
   /* Is this contest rated for someone with rating r? */
   function ratedFor(name, r) {
@@ -286,7 +331,7 @@
   /* { delta, perf, rank, n } or { unrated: true } or null when not enough data yet. */
   L.predict = function (st) {
     const s = L.sample;
-    if (!L.contest || !L.rows || !s || s.contestId !== L.contest.id || !s.ratings.length) return null;
+    if (!L.contest || !L.rows || !s || s.contestId !== L.contest.id || s.shift == null || !s.ratings.length) return null;
     const old = st.stats && st.stats.rating != null ? st.stats.rating : 1400;
     if (!ratedFor(L.contest.name || '', old)) return { unrated: true };
     let list, me;
@@ -305,15 +350,8 @@
       n++;
       if (r.points > me.points || (r.points === me.points && r.penalty <= me.penalty)) rank++;
     }
-    const w = (n - 1) / s.ratings.length;
-    const seed = R => { let x = 1; for (const rj of s.ratings) x += w / (1 + Math.pow(10, (R - rj) / 400)); return x; };
-    const ratingForSeed = target => {
-      let lo = -1000, hi = 6000;
-      for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (seed(mid) < target) hi = mid; else lo = mid; }
-      return (lo + hi) / 2;
-    };
-    const need = ratingForSeed(Math.sqrt(seed(old) * rank));
-    return { delta: Math.trunc((need - old) / 2) - 1, perf: Math.round(ratingForSeed(rank)), rank, n };
+    const seed = seedFn(s.ratings, n);
+    return { delta: rawDelta(seed, old, rank) + s.shift, perf: Math.round(ratingForSeed(seed, rank)), rank, n };
   };
 
   /* ---------- Virtual: your score and ghost standings ---------- */
@@ -459,8 +497,9 @@
     '</div>';
   }
   function predictStat(st) {
-    if (!(L.mode === 'live' || L.kind === 'virtual')) return '';
-    const p = L.predict(st);
+    const saved = L.summary && L.summary.pred;
+    if (!(L.mode === 'live' || L.kind === 'virtual' || saved || awaitingRating())) return '';
+    const p = L.predict(st) || (L.kind === 'official' ? saved : null);
     const label = L.kind === 'virtual' ? 'IF RATED' : 'PREDICTED';
     if (!p) return stat(label, '<span class="dim">' + (L.sampleLoading ? '...' : '-') + '</span>');
     if (p.unrated) return stat(label, '<span class="dim small">UNRATED</span>');
